@@ -28,8 +28,8 @@ Twitterライクなテキストベース SNS。すべてのユーザーはいず
 
 - テキスト投稿・タイムライン閲覧
 - コミュニティ作成・参加・ロール管理
-- 投稿ルールの定義（投稿間隔・時間帯・1日の上限数・禁止コンテンツ）
-- LLMによるルール逸脱の自動検知（soft/hard違反の分類）
+- コミュニティルールの定義（禁止コンテンツのモデレーションだけでなく、特定時間の投稿制限(BeReal風)や、文体縛り(七五調など)のスタイル制約も含む）
+- LLMと静的チェッカーによるルール評価（モデレーション違反と、単なる形式・スタイルエラーの分離）
 - モデレーター・管理者によるレビューフロー
 - ユーザーの異議申し立て
 
@@ -165,7 +165,7 @@ C4Component
 
   System_Boundary(post_svc, "Post Service") {
     Component(usecase, "SubmitPost UseCase", "Application層", "ユースケース単位のオーケストレーション")
-    Component(aggregate, "Post 集約（AR）", "Domain層", "submit() / approve() / reject()\nPostStatus VO / ViolationResult VO")
+    Component(aggregate, "Post 集約（AR）", "Domain層", "submit() / approve() / reject()\nPostStatus VO / RuleEvaluationResult VO")
     Component(repo, "PostRepository", "Infrastructure層", "PostgreSQL永続化\nOutboxテーブルへの書き込み")
     Component(publisher, "EventPublisher", "Infrastructure層", "OutboxからBrokerへイベント発行")
     Component(audit, "moderation_logs", "Infrastructure層", "監査ログテーブル\nactor / action / reason / occurred_at")
@@ -195,14 +195,21 @@ C4Component
 2. **Embedding Filter** — pgvectorで過去違反との類似度検索。閾値未満はLLMをスキップ
 3. **LLM Judge** — 本当に怪しいものだけLLMへ。コスト大幅削減
 
+**ルールの種類と判定境界:**
+
+1. **Sync Rule Checker (静的判定):** 時間帯(BeReal風)、文字数、正規表現など、メタデータや単純文字列の検証。NG時は即座に弾く。
+2. **Embedding Filter (類似検索):** 過去のモデレーション違反とのベクトル類似度検索。
+3. **LLM Judge (LLM判定):** 七五調などの文体縛り、ロールプレイ、誹謗中傷など、文脈・意味の解釈が必要な検証。
+
 **Verdict Router の挙動:**
 
-| verdict | severity | 挙動 |
-|---|---|---|
-| approved | - | post.approved イベントを発行 |
-| rejected | hard | post.rejected イベントを発行。ユーザーに通知 |
-| rejected | soft | post.flagged イベント。管理者に通知して仮承認 |
-| uncertain | - | post.needs_review。人間レビューキューに積む |
+| verdict | severity | 扱い | 挙動 |
+|---|---|---|---|
+| approved | - | - | post.approved イベントを発行 |
+| rejected | format_error | スタイル/形式エラー | post.rejected 発行。書き直し要求（ペナルティなし） |
+| rejected | moderation_hard | 悪質な違反 | post.rejected 発行。ユーザー通知＆ペナルティ加算対象 |
+| flagged | moderation_soft | グレーゾーン | post.flagged 発行。管理者に通知して仮承認 |
+| uncertain | - | LLM判定不能 | post.needs_review。人間レビューキューに積む |
 
 ```mermaid
 C4Component
@@ -212,7 +219,7 @@ C4Component
     Component(sync, "Sync Rule Checker", "Domain Service", "Redisで即時チェック\n投稿間隔 / 上限数 / 時間帯")
     Component(embed, "Embedding Filter", "Domain Service", "pgvectorで類似検索\n過去違反との比較・閾値判定")
     Component(adapter, "LLMJudgeAdapter", "ACL（腐敗防止層）", "RuleJudgePort実装\nOllama / Claude APIを隠蔽")
-    Component(router, "Verdict Router", "Application層", "approved / rejected / needs_review\nhard / soft severity判定")
+    Component(router, "Verdict Router", "Application層", "approved / rejected / needs_review\n形式エラー / 悪質違反の分離")
   }
 
   Container_Ext(broker, "Message Broker", "Redpanda")
@@ -225,7 +232,7 @@ C4Component
   Rel(adapter, llm, "判定依頼・結果変換")
   Rel(sync, embed, "同期NG以外を通過")
   Rel(embed, adapter, "閾値超えのみ通過")
-  Rel(adapter, router, "ViolationResult返却")
+  Rel(adapter, router, "RuleEvaluationResult返却")
   Rel(router, broker, "PostApproved / Rejected / Flagged / NeedsReview", "非同期")
 ```
 
@@ -246,25 +253,29 @@ C4が「どこで動くか」を示すのに対し、DDDは「何を作るか」
 ```mermaid
 graph TB
   subgraph CommunityBC["Community Bounded Context"]
-    CA["Community（AR）\naddRule / assignRole / ban"]
+    CA["Community（AR）\nassignRole / ban"]
     ME["Membership\n（Entity）"]
-    CR["CommunityRule\n（Entity）"]
     RO["Role\n（VO）"]
-    RC["RuleConfig\n（VO）"]
     CA --> ME
-    CA --> CR
     ME --> RO
-    CR --> RC
+  end
+
+  subgraph RuleBC["Rule Bounded Context"]
+    RA["Rule（AR）\nupdatePrompt / toggle"]
+    RT["RuleType\n（VO）"]
+    RC["RuleConfig\n（VO）"]
+    RA --> RT
+    RA --> RC
   end
 
   subgraph PostBC["Post Bounded Context"]
     PA["Post（AR）\nsubmit / approve / reject"]
     PS["PostStatus\n（VO）"]
-    VR["ViolationResult\n（VO）"]
+    RR["RuleEvaluationResult\n（VO）"]
     CI["CommunityId\n（VO）"]
     AI["AuthorId\n（VO）"]
     PA --> PS
-    PA --> VR
+    PA --> RR
     PA --> CI
     PA --> AI
   end
@@ -275,8 +286,9 @@ graph TB
   end
 
   CommunityBC -- "CommunityId のみ参照" --> PostBC
+  RuleBC -- "CommunityId のみ参照" --> CommunityBC
   PostBC --> RES
-  CommunityBC --> RES
+  RuleBC --> RES
   RES --> LJA
 ```
 
@@ -305,8 +317,6 @@ classDiagram
     +CommunityId id
     +String name
     +UserId createdBy
-    +addRule(rule: CommunityRule) void
-    +removeRule(ruleId: RuleId) void
     +assignRole(userId: UserId, role: Role) void
     +ban(userId: UserId, reason: String) void
     +transferOwnership(newOwnerId: UserId) void
@@ -319,14 +329,6 @@ classDiagram
     +Timestamp joinedAt
   }
 
-  class CommunityRule {
-    +RuleId id
-    +CommunityId communityId
-    +String type
-    +RuleConfig config
-    +Boolean active
-  }
-
   class Role {
     <<Value Object>>
     +String value
@@ -335,28 +337,72 @@ classDiagram
     +canEditRules() bool
   }
 
+  class CommunityDomainEvents {
+    <<Domain Events>>
+    MemberJoined
+    MemberBanned
+    OwnerTransferred
+  }
+
+  Community "1" --> "0..*" Membership
+  Membership --> Role
+  Community ..> CommunityDomainEvents : 発行
+```
+
+---
+
+### Rule集約
+
+モデレーションルールや、コミュニティ固有のスタイル（七五調など）・イベント（時間制約など）のルールを定義する集約。
+Community集約から独立させることで、ルールのバージョン管理やプロンプトの更新が、メンバー管理のトランザクションに影響を与えないようにする。
+
+**ルールの種類 (RuleType):**
+- `MODERATION`: 誹謗中傷やスパムの禁止（違反時はペナルティ）
+- `STYLE`: 七五調、関西弁などの文体・形式の制約（違反時は書き直し要求のみ）
+- `EVENT`: BeReal風の特定時間帯のみ投稿可能などの制約
+
+```mermaid
+classDiagram
+  class Rule {
+    +RuleId id
+    +CommunityId communityId
+    +RuleType type
+    +String name
+    +RuleConfig config
+    +String llmPrompt
+    +Int version
+    +Boolean active
+    +updateConfig(config: RuleConfig) void
+    +updatePrompt(prompt: String) void
+    +toggleActive(active: Boolean) void
+  }
+
+  class RuleType {
+    <<Value Object>>
+    +String value
+    isModeration() bool
+    isStyle() bool
+    isEvent() bool
+  }
+
   class RuleConfig {
     <<Value Object>>
     +Int minIntervalMinutes
     +Int dailyLimit
     +List allowedHours
-    +List forbiddenWords
+    +List exactMatchKeywords
   }
 
-  class CommunityDomainEvents {
+  class RuleDomainEvents {
     <<Domain Events>>
-    MemberJoined
-    MemberBanned
+    RuleCreated
     RuleUpdated
-    RuleAdded
-    OwnerTransferred
+    RuleDeactivated
   }
 
-  Community "1" --> "0..*" Membership
-  Community "1" --> "0..*" CommunityRule
-  Membership --> Role
-  CommunityRule --> RuleConfig
-  Community ..> CommunityDomainEvents : 発行
+  Rule --> RuleType
+  Rule --> RuleConfig
+  Rule ..> RuleDomainEvents : 発行
 ```
 
 ---
@@ -388,8 +434,8 @@ classDiagram
     +PostStatus status
     +submit() void
     +approve() void
-    +reject(result: ViolationResult) void
-    +flag(result: ViolationResult) void
+    +reject(result: RuleEvaluationResult) void
+    +flag(result: RuleEvaluationResult) void
   }
 
   class PostStatus {
@@ -400,14 +446,14 @@ classDiagram
     isRejected() bool
   }
 
-  class ViolationResult {
+  class RuleEvaluationResult {
     <<Value Object>>
-    +String rule
+    +String ruleId
     +String severity
     +String reason
     +Float confidence
-    isHard() bool
-    isSoft() bool
+    isFormatError() bool
+    isModerationViolation() bool
   }
 
   class CommunityId {
@@ -453,20 +499,20 @@ DIコンテナで差し替えるだけでOllama / Claude APIを切り替えら�
 classDiagram
   class RuleEvaluationService {
     <<Domain Service>>
-    +evaluate(post: Post, rules: CommunityRule[]) ViolationResult
+    +evaluate(post: Post, rules: Rule[]) RuleEvaluationResult
   }
 
   class RuleJudgePort {
     <<interface>>
-    +judge(post: Post, rules: CommunityRule[]) ViolationResult
+    +judge(post: Post, rules: Rule[]) RuleEvaluationResult
   }
 
   class LLMJudgeAdapter {
     <<ACL>>
     -llmClient: LLMClient
-    +judge(post: Post, rules: CommunityRule[]) ViolationResult
+    +judge(post: Post, rules: Rule[]) RuleEvaluationResult
     -buildPrompt(post, rules) String
-    -toViolationResult(raw) ViolationResult
+    -toEvaluationResult(raw) RuleEvaluationResult
   }
 
   class OllamaClient {
@@ -585,6 +631,7 @@ sequenceDiagram
 | LLM抽象化（ACL） | **採用** | Ollama / Claude APIを切り替え可能。ドメインロジックへの影響ゼロ |
 | クラウド非依存 | **採用** | MinIO(S3互換) / Redpanda(Kafka互換) / K3s。どのIaaSにも最小コストで移行可 |
 | Community Owner複数 | **不採用** | 権限競合が発生する。Owner1人＋移譲機能で対応 |
-| DDDフル適用 | **Community / Post集約のみ** | Feed / Notification はCRUDで十分。過剰設計を避ける |
+| Ruleの独立集約化 | **採用** | ルールがモデレーションだけでなく、コミュニティ独自のスタイル（七五調等）やイベント（時間制約等）など複雑なライフサイクルを持つため。Community集約の肥大化を防ぐ |
+| DDDフル適用 | **Community / Rule / Post集約のみ** | Feed / Notification はCRUDで十分。過剰設計を避ける |
 | Choreography | **基本方針** | 投稿フローなど補償不要なケースはイベントを連鎖させる |
 | Saga（Orchestration） | **例外採用** | ユーザー削除・コミュニティ削除など部分失敗の補償が必要な場合のみ |
