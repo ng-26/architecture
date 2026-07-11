@@ -94,10 +94,6 @@ C4Context
 - API Gateway → 各Service: **gRPC**（型安全・高速・スキーマ自動生成）
 - サービス間の副作用通知: **Message Broker経由の非同期イベント**（直接依存を排除）
 
-**Outbox Pattern:**
-Post ServiceはDBへの保存とOutboxテーブルへのイベント書き込みを同一トランザクションで行う。
-Outbox WorkerがBrokerへ発行することで「保存されたのにイベントが消えた」を防ぐ。
-
 ```mermaid
 C4Container
   title Container — Community SNS
@@ -109,16 +105,16 @@ C4Container
 
     Container(gateway, "API Gateway", "gRPC-gateway", "REST→gRPC変換\nJWT認証 / レートリミット\nLinkerd経由でmTLS")
 
-    Container(post, "Post Service", "gRPC", "投稿受付・保存\nOutbox Pattern")
+    Container(post, "Post Service", "gRPC", "投稿受付・保存")
     Container(community, "Community Service", "gRPC", "コミュニティ管理\nロール管理 / GetRules RPC")
     Container(feed, "Feed Service", "gRPC", "タイムライン生成\nRedisキャッシュ")
     Container(notification, "Notification Service", "gRPC", "WebSocket / Push通知")
 
-    Container(broker, "Message Broker", "Redis Streams → Redpanda", "非同期イベント配信\nKafka互換・Outbox経由")
+    Container(broker, "Message Broker", "Redis Streams → Redpanda", "非同期イベント配信\nKafka互換")
 
     Container(rule, "Rule / LLM Judge Service", "", "ルール評価・LLM判定\nVerdict Router")
 
-    ContainerDb(pg, "PostgreSQL", "DB", "永続化 / Outboxテーブル")
+    ContainerDb(pg, "PostgreSQL", "DB", "永続化")
     ContainerDb(redis, "Redis", "Cache", "キャッシュ / レートリミット\n投稿間隔チェック")
     ContainerDb(vector, "pgvector", "PostgreSQL拡張", "LLM類似検索\n過去違反との比較")
     ContainerDb(minio, "MinIO", "S3互換", "オブジェクトストレージ")
@@ -134,7 +130,7 @@ C4Container
   Rel(gateway, feed, "タイムライン取得", "gRPC")
   Rel(gateway, notification, "通知操作", "gRPC")
   Rel(post, community, "GetRules RPC", "gRPC")
-  Rel(post, broker, "PostSubmitted", "非同期", "Outbox経由")
+  Rel(post, broker, "PostSubmitted", "非同期")
   Rel(broker, rule, "PostSubmitted", "非同期")
   Rel(broker, feed, "PostApproved", "非同期")
   Rel(broker, notification, "PostApproved / Rejected", "非同期")
@@ -581,7 +577,7 @@ sequenceDiagram
   CS-->>PS: rules[]
 
   PS->>PS: Post集約.submit()
-  PS->>BR: PostSubmitted（Outbox経由）
+  PS->>BR: PostSubmitted
 
   BR->>RS: PostSubmitted
   RS->>RS: Sync Rule Checker（Redis）
@@ -636,7 +632,6 @@ sequenceDiagram
 | 判断 | 採用/不採用 | 理由 |
 |---|---|---|
 | イベントソーシング | **不採用** | 監査ログテーブルで要件を満たせる。運用コスト・GDPRリスクが高すぎる |
-| Outbox Pattern | **採用** | DBとBrokerへの書き込みを同一トランザクションに収め、イベント消失を防ぐ |
 | gRPCサービス間通信 | **採用** | 型安全・スキーマ自動生成・HTTP/2多重化 |
 | Message Broker | **採用（Redpanda）** | Redis Streamsから始めてKafka互換で段階移行 |
 | LLM抽象化（ACL） | **採用** | Ollama / Claude APIを切り替え可能。ドメインロジックへの影響ゼロ |
