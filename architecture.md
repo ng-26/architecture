@@ -42,6 +42,8 @@ Twitterライクなテキストベース SNS。すべてのユーザーはいず
 | クラウド非依存 | マネージドサービスを使わずOSSで代替。どのインフラでも動く |
 | 疎結合 | サービス間はイベント駆動で繋ぎ、直接依存を排除 |
 | 型安全 | サービス間通信はgRPC + Protobufで型を強制 |
+| Onion Architecture | Ports & Adaptersパターンを採用。ドメイン層を外部依存から完全に隔離しDDDを保護 |
+| テスタビリティ (Fake) | DBやLLM等の外部依存はインターフェース(Port)化し、テスト時はFake(偽実装)を注入して高速化 |
 | LLM抽象化 | ACL（腐敗防止層）でLLMの詳細をドメインから隔離。モデル変更の影響ゼロ |
 | シンプルさ優先 | イベントソーシングは不採用。監査ログテーブルで十分な要件を満たす |
 
@@ -151,13 +153,14 @@ C4Container
 
 Post Serviceの内部コンポーネントを示す図。
 DDDのレイヤードアーキテクチャに従い、Application層 → Domain層 → Infrastructure層の順に依存する。
+（正確には Onion Architecture / Ports & Adapters を採用し、DBやBrokerへの依存はPortを介して逆転させています）
 
 **ポイント:**
 
 - `SubmitPost UseCase` がオーケストレーションを担い、Domain層を呼び出す
-- `Post集約（AR）` がビジネスロジックを持つ。Serviceに書かない
-- `PostRepository` と `Outbox` は同一トランザクションで書き込む
-- `moderation_logs` は監査ログテーブル。イベントソーシングは不採用
+- `Post集約（AR）` がビジネスロジックを持つ。外部インフラには一切依存しない純粋なオブジェクト
+- DB永続化やイベント発行は `Port`（インターフェース）に依存する
+- テスト時はインフラ層のAdapterを `FakePostRepository` や `FakeEventPublisher` に差し替えることで、高速かつ副作用のないテストが可能
 
 ```mermaid
 C4Component
@@ -165,21 +168,28 @@ C4Component
 
   System_Boundary(post_svc, "Post Service") {
     Component(usecase, "SubmitPost UseCase", "Application層", "ユースケース単位のオーケストレーション")
-    Component(aggregate, "Post 集約（AR）", "Domain層", "submit() / approve() / reject()\nPostStatus VO / RuleEvaluationResult VO")
-    Component(repo, "PostRepository", "Infrastructure層", "PostgreSQL永続化\nOutboxテーブルへの書き込み")
-    Component(publisher, "EventPublisher", "Infrastructure層", "OutboxからBrokerへイベント発行")
+    Component(aggregate, "Post 集約（AR）", "Domain層", "純粋なドメインロジック\nPostStatus VO / RuleEvaluationResult VO")
     Component(audit, "moderation_logs", "Infrastructure層", "監査ログテーブル\nactor / action / reason / occurred_at")
+    
+    Component(repo_port, "PostRepositoryPort", "Application層", "永続化のインターフェース (Port)")
+    Component(pub_port, "EventPublisherPort", "Application層", "イベント発行のインターフェース (Port)")
+
+    Component(repo_adapter, "PostRepositoryAdapter", "Infrastructure層", "PostgreSQL永続化\nテスト時は FakeRepository に差替")
+    Component(pub_adapter, "EventPublisherAdapter", "Infrastructure層", "Brokerへイベント発行\nテスト時は FakePublisher に差替")
   }
 
   Container_Ext(broker, "Message Broker", "Redpanda")
   ContainerDb_Ext(pg, "PostgreSQL", "DB")
 
-  Rel(usecase, aggregate, "呼び出し")
-  Rel(aggregate, repo, "永続化")
+  Rel(usecase, aggregate, "ドメイン呼び出し")
   Rel(aggregate, audit, "ログ記録")
-  Rel(repo, publisher, "Outboxイベント")
-  Rel(publisher, broker, "PostSubmitted発行", "非同期")
-  Rel(repo, pg, "読み書き")
+  Rel(usecase, repo_port, "永続化依頼")
+  Rel(usecase, pub_port, "イベント発行依頼")
+  Rel(repo_adapter, repo_port, "実装 (DIP)")
+  Rel(pub_adapter, pub_port, "実装 (DIP)")
+  
+  Rel(repo_adapter, pg, "読み書き")
+  Rel(pub_adapter, broker, "PostSubmitted発行", "非同期")
 ```
 
 ---
@@ -484,16 +494,15 @@ classDiagram
 
 ---
 
-### Domain Services / ACL
+### Domain Services / ACL と Fake実装
 
 **RuleEvaluationService（Domain Service）:**
 Community集約とPost集約をまたぐルール評価ロジックを担う。
 どちらの集約にも属さないビジネスロジックはDomain Serviceに置く。
 
-**LLMJudgeAdapter（ACL）:**
-`RuleJudgePort` インターフェースを実装する腐敗防止層。
-LLMのレスポンス形式・エラーハンドリング・モデル固有の詳細をすべてAdapterの中に閉じ込める。
-DIコンテナで差し替えるだけでOllama / Claude APIを切り替えられる。
+**Onion Architecture と Fake実装 (Ports & Adapters):**
+ドメインロジック（`RuleEvaluationService`）は外部のLLMに直接依存せず、インターフェースである `RuleJudgePort`（Port）にのみ依存します（依存関係逆転の原則）。
+これにより、テスト時やローカル開発時には本物のLLMを叩く `LLMJudgeAdapter`（Adapter）の代わりに、決定論的な結果を即座に返す `FakeLLMJudgeAdapter`（Fake）をDIで注入できます。コストや遅延を気にせず、DDDの中心となるドメインロジックのテストを高速に回すことが可能です。
 
 ```mermaid
 classDiagram
@@ -503,30 +512,32 @@ classDiagram
   }
 
   class RuleJudgePort {
-    <<interface>>
+    <<Port / interface>>
     +judge(post: Post, rules: Rule[]) RuleEvaluationResult
   }
 
   class LLMJudgeAdapter {
-    <<ACL>>
+    <<Adapter / ACL>>
     -llmClient: LLMClient
     +judge(post: Post, rules: Rule[]) RuleEvaluationResult
     -buildPrompt(post, rules) String
     -toEvaluationResult(raw) RuleEvaluationResult
   }
 
+  class FakeLLMJudgeAdapter {
+    <<Fake Adapter>>
+    -mockResults: Map~RuleId, RuleEvaluationResult~
+    +judge(post: Post, rules: Rule[]) RuleEvaluationResult
+  }
+
   class OllamaClient {
     +complete(prompt: String) String
   }
 
-  class ClaudeAPIClient {
-    +complete(prompt: String) String
-  }
-
   RuleEvaluationService --> RuleJudgePort
-  LLMJudgeAdapter ..|> RuleJudgePort
-  LLMJudgeAdapter --> OllamaClient : 本番（セルフホスト）
-  LLMJudgeAdapter --> ClaudeAPIClient : 外部API使用時
+  LLMJudgeAdapter ..|> RuleJudgePort : 本番用実装
+  FakeLLMJudgeAdapter ..|> RuleJudgePort : テスト・ローカル用実装
+  LLMJudgeAdapter --> OllamaClient
 ```
 
 ---
@@ -632,6 +643,8 @@ sequenceDiagram
 | クラウド非依存 | **採用** | MinIO(S3互換) / Redpanda(Kafka互換) / K3s。どのIaaSにも最小コストで移行可 |
 | Community Owner複数 | **不採用** | 権限競合が発生する。Owner1人＋移譲機能で対応 |
 | Ruleの独立集約化 | **採用** | ルールがモデレーションだけでなく、コミュニティ独自のスタイル（七五調等）やイベント（時間制約等）など複雑なライフサイクルを持つため。Community集約の肥大化を防ぐ |
+| Onion Architecture | **採用** | Port&Adapterによってドメインロジックをインフラから完全に隔離する。DDDの純粋性を守るため |
+| テスト用Fakeの導入 | **採用** | LLM APIやDBなどの外部依存をFake実装に差し替え可能にし、テストコストの削減と開発サイクルを高速化するため |
 | DDDフル適用 | **Community / Rule / Post集約のみ** | Feed / Notification はCRUDで十分。過剰設計を避ける |
 | Choreography | **基本方針** | 投稿フローなど補償不要なケースはイベントを連鎖させる |
 | Saga（Orchestration） | **例外採用** | ユーザー削除・コミュニティ削除など部分失敗の補償が必要な場合のみ |
